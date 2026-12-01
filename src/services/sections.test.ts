@@ -1,7 +1,12 @@
 import type { Alignments } from "@/services/sections";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { getRailSections, sectionsFromElements } from "@/services/sections";
+import {
+	getRailSections,
+	namedQuery,
+	sectionsFromElements,
+	trackQuery,
+} from "@/services/sections";
 
 void test("track sections load the published static snapshot", async (t) => {
 	const originalFetch = globalThis.fetch;
@@ -73,6 +78,26 @@ void test("track sections load the published static snapshot", async (t) => {
 	]);
 });
 
+void test("the overpass queries stay box-scoped and skip set-wide around", () => {
+	for (const query of [namedQuery(), trackQuery()]) {
+		// Every statement is limited by the corridor box. A set-qualified
+		// `around` over a corridor's worth of labels is what timed the monthly
+		// snapshot out; a timed-out query answers 200 with no elements, which
+		// was then written out as an empty snapshot.
+		const statements = query
+			.split("\n")
+			.map((line) => line.trim())
+			.filter((line) => line.startsWith("way[") || line.startsWith("node["));
+		assert.ok(statements.length > 0);
+		assert.ok(
+			statements.every((line) => line.includes("(40.45,-74.05,41.05,-71.8)")),
+			"every statement is box-scoped"
+		);
+		assert.ok(!query.includes("around"), "no set-wide around");
+		assert.ok(query.includes("[timeout:180]"), "a limit long enough to run");
+	}
+});
+
 void test("overpass elements become labels and the rails under them", () => {
 	// A slice of LIRR alignment through West Side Yard, as the shapes table
 	// draws it: everything nearby belongs to the railroad.
@@ -126,11 +151,22 @@ void test("overpass elements become labels and the rails under them", () => {
 					{ lat: 41.501, lon: -72.999 },
 				],
 			},
+			// One of the yard's own tracks, mapped with the name the railroad
+			// knows it by: rails to draw, not a place to label.
+			{
+				type: "way",
+				id: 5,
+				tags: { railway: "rail", name: "Yard Track 12" },
+				geometry: [
+					{ lat: 40.7546, lon: -74.0005 },
+					{ lat: 40.7548, lon: -74.0001 },
+				],
+			},
 		],
 		lines
 	);
 
-	assert.equal(sections.length, 3);
+	assert.equal(sections.length, 4);
 	assert.ok(
 		sections.every((section) => section.name !== "Distant Siding"),
 		"features away from the railroad are dropped"
@@ -163,4 +199,15 @@ void test("overpass elements become labels and the rails under them", () => {
 	const box = sections.find((section) => section.kind === "signal_box");
 	assert.equal(box?.name, "WSE");
 	assert.equal(box?.geometry, undefined);
+
+	// A named yard rail keeps its polyline but is marked as a track, so a map
+	// draws it instead of labelling "Yard Track 12".
+	const namedRail = sections.find(
+		(section) => section.name === "Yard Track 12"
+	);
+	assert.equal(namedRail?.kind, "track");
+	assert.deepEqual(namedRail?.geometry, [
+		[-74.0005, 40.7546],
+		[-74.0001, 40.7548],
+	]);
 });

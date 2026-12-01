@@ -1,4 +1,5 @@
 import type { Point } from "@/lib/geo";
+import { setTimeout as sleep } from "node:timers/promises";
 import { distanceMeters } from "@/lib/geo";
 import { getRoutes } from "@/services/routes";
 
@@ -17,8 +18,29 @@ import { getRoutes } from "@/services/routes";
 const OVERPASS_URL =
 	process.env.OVERPASS_URL ?? "https://overpass-api.de/api/interpreter";
 
-/** Large-corridor query can queue during OSM maintenance. */
-const ATTEMPT_TIMEOUT_MS = 120_000;
+/**
+ * The corridor query can wait in Overpass's queue before it runs, so the
+ * client timeout has to cover the server's own 180 s query limit and that wait.
+ */
+const ATTEMPT_TIMEOUT_MS = 240_000;
+
+/**
+ * Overpass answers `429`/`502`/`503`/`504` while every query worker is busy and
+ * its queue is full; its own 502 page asks clients to retry with exponential
+ * backoff. A monthly job that gave up on the first one published nothing.
+ */
+const BUSY_STATUS = new Set([429, 502, 503, 504]);
+
+/** The backoff the server asks for: 15 s, doubling, capped at two minutes. */
+const RETRY_DELAY_MS = 15_000;
+const MAX_RETRY_DELAY_MS = 120_000;
+
+/**
+ * How long one query may keep retrying a saturated server. Capacity refusals
+ * arrive in under a second and clear unevenly — a short attempt budget skipped
+ * two monthly snapshots — while a monthly job can afford a quarter of an hour.
+ */
+const RETRY_BUDGET_MS = 15 * 60_000;
 
 /** The LIRR corridor: Penn and Grand Central out to Greenport and Montauk. */
 const CORRIDOR = { south: 40.45, west: -74.05, north: 41.05, east: -71.8 };
@@ -67,8 +89,9 @@ export type RailSection = {
 	name: string;
 	/**
 	 * The OpenStreetMap tag the feature was mapped with, e.g. `yard`. `track`
-	 * marks an unnamed track way collected under the named feature it belongs
-	 * to — the rails of a yard rather than the yard's label.
+	 * marks a track way — the unnamed rails collected under the named feature
+	 * they belong to, or a named yard track such as "Babylon Yard Track 10" —
+	 * that is drawn as rails rather than labelled as a place.
 	 */
 	kind: string;
 	location: Point;
@@ -148,6 +171,16 @@ function distanceToLine(point: Point, line: Array<[number, number]>): number {
 	return closest;
 }
 
+/** The server is saturated rather than the query being wrong: worth retrying. */
+class OverpassBusyError extends Error {
+	readonly status: number;
+
+	constructor(status: number) {
+		super(`responded ${status}`);
+		this.status = status;
+	}
+}
+
 /** One Overpass query, with the identifying agent its usage policy asks for. */
 async function askOverpass(url: string, query: string): Promise<unknown> {
 	let response: Response;
@@ -168,48 +201,89 @@ async function askOverpass(url: string, query: string): Promise<unknown> {
 		);
 	}
 
+	if (BUSY_STATUS.has(response.status))
+		throw new OverpassBusyError(response.status);
 	if (response.status >= 300) throw new Error(`responded ${response.status}`);
 
 	return response.json();
 }
 
+const BOX = `${CORRIDOR.south},${CORRIDOR.west},${CORRIDOR.north},${CORRIDOR.east}`;
+
 /**
- * Every named feature of the given kinds inside the corridor, plus the
- * unnamed track ways of yards and sidings — those are the rails a reader
- * expects to see under a yard name, and they carry no `name` or `ref` to
- * query by. The track ways are gathered only around the named features
- * (Overpass asks to be queried sparingly, and a metro-wide siding query is
- * neither); `out geom` returns each way's polyline, nodes answer as points.
+ * One tag query per key rather than one per value: nine exact statements per
+ * type pushed the corridor scan past Overpass's time limit, and a value regex
+ * still reads only elements that carry the key at all.
  */
-function sectionQuery(): string {
-	const box = `${CORRIDOR.south},${CORRIDOR.west},${CORRIDOR.north},${CORRIDOR.east}`;
-	const parts = RAILWAY_TAGS.flatMap((tag) => [
-		`  way["railway"="${tag}"]["name"](${box});`,
-		`  node["railway"="${tag}"]["name"](${box});`,
-	]);
-	parts.push(`  way["landuse"="railway"]["name"](${box});`);
-	const tracks = UNNAMED_TRACK_TAGS.map(
-		(tag) => `  way["railway"="${tag}"](around:${TRACK_ATTACH_METRES}, .named);`
-	);
-	// `railway=rail` yard track is the other half of the same rails.
-	tracks.push(
-		`  way["railway"="rail"]["service"="yard"](around:${TRACK_ATTACH_METRES}, .named);`
-	);
-
-	return `[out:json][timeout:90];\n(\n${parts.join("\n")}\n)->.named;\n(\n  .named;\n${tracks.join("\n")}\n);\nout geom;`;
+function tagAlternation(tags: string[]): string {
+	return `^(${tags.join("|")})$`;
 }
 
-/** The monthly workflow asks one configured Overpass instance and exits. */
-async function askOverpassForSections(query: string): Promise<unknown> {
-	return askOverpass(OVERPASS_URL, query);
+/**
+ * The named features worth labelling: yards, junctions, crossovers, signal
+ * boxes and the rest of `RAILWAY_TAGS`, plus named railway landuse. Nodes
+ * answer as points, `out geom` gives every way its polyline.
+ */
+export function namedQuery(): string {
+	const kinds = tagAlternation(RAILWAY_TAGS);
+
+	return `[out:json][timeout:180];\n(\n  way["railway"~"${kinds}"]["name"](${BOX});\n  node["railway"~"${kinds}"]["name"](${BOX});\n  way["landuse"="railway"]["name"](${BOX});\n);\nout geom;`;
 }
 
-/** The features in an Overpass payload, ignoring anything unexpected in it. */
+/**
+ * The unnamed rails of yards and sidings, in the corridor rather than around
+ * the named features: a set-qualified `around` over a corridor's worth of
+ * labels is what timed the query out. The 500 m match to a named feature
+ * happens in `trackWaysFor` once both payloads are in hand.
+ */
+export function trackQuery(): string {
+	const kinds = tagAlternation(UNNAMED_TRACK_TAGS);
+
+	return `[out:json][timeout:180];\n(\n  way["railway"~"${kinds}"](${BOX});\n  way["railway"="rail"]["service"="yard"](${BOX});\n);\nout geom;`;
+}
+
+/**
+ * One query, with the backoff Overpass asks for when its workers are all busy.
+ * The wait doubles between attempts until the budget runs out; a query the
+ * server rejected for its own reasons is never retried.
+ */
+async function askOverpassForSections(
+	query: string,
+	deadline = Date.now() + RETRY_BUDGET_MS,
+	attempt = 0
+): Promise<unknown> {
+	try {
+		return await askOverpass(OVERPASS_URL, query);
+	} catch (error) {
+		const wait = Math.min(RETRY_DELAY_MS * 2 ** attempt, MAX_RETRY_DELAY_MS);
+		if (!(error instanceof OverpassBusyError) || Date.now() + wait > deadline)
+			throw error;
+
+		console.warn(
+			`Overpass ${error.status}; retrying in ${Math.round(wait / 1000)}s`
+		);
+		await sleep(wait);
+
+		return askOverpassForSections(query, deadline, attempt + 1);
+	}
+}
+
+/**
+ * The features in an Overpass payload, ignoring anything unexpected in it. A
+ * timed-out or out-of-memory query still answers HTTP 200, with the reason in
+ * `remark` and no elements; taking that as an empty result is how an empty
+ * snapshot got written.
+ */
 function overpassElements(payload: unknown): OverpassElement[] {
 	if (typeof payload !== "object" || payload === null)
 		throw new Error("OpenStreetMap returned an unexpected payload");
 
-	const { elements } = payload as { elements?: unknown };
+	const { elements, remark } = payload as {
+		elements?: unknown;
+		remark?: unknown;
+	};
+	if (typeof remark === "string" && remark)
+		throw new Error(`OpenStreetMap: ${remark}`);
 
 	return Array.isArray(elements)
 		? elements.filter((element) => isOverpassElement(element))
@@ -297,7 +371,15 @@ function sectionFor(
 			// The tag the label came from. A yard is routinely mapped as rail
 			// landuse as well as by its railway tag, and the two are deduped into
 			// one label, so the less specific of the two is named as such.
-			kind: element.tags?.railway ?? "landuse",
+			//
+			// A named `railway=rail` way is not a place at all: it is one of a
+			// yard's own tracks, mapped with the name the railroad knows it by
+			// ("Babylon Yard Track 10"). Labelling those put 257 points on the
+			// map for rails that are drawn anyway, so they count as rails.
+			kind:
+				element.tags?.railway === "rail"
+					? "track"
+					: (element.tags?.railway ?? "landuse"),
 			location,
 			distance: Math.round(distance),
 			...(geometry ? { geometry } : {}),
@@ -404,12 +486,15 @@ export function sectionsFromElements(
  * belongs to (`kind: "track"`) so the rails themselves reach the map.
  */
 export async function fetchRailSections(): Promise<RailSection[]> {
-	const [payload, lines] = await Promise.all([
-		askOverpassForSections(sectionQuery()),
-		alignments(),
-	]);
+	// The alignments are read from the static GTFS parquet, so they load while
+	// the first Overpass query runs. The two Overpass queries stay sequential:
+	// the instance is shared and asks not to be hit in parallel.
+	const linesPromise = alignments();
+	const named = overpassElements(await askOverpassForSections(namedQuery()));
+	const tracks = overpassElements(await askOverpassForSections(trackQuery()));
+	const lines = await linesPromise;
 
-	return sectionsFromElements(overpassElements(payload), lines);
+	return sectionsFromElements([...named, ...tracks], lines);
 }
 
 /** Public static snapshot, regenerated monthly by `.github/workflows/update-rail-sections.yml`. */
@@ -459,10 +544,6 @@ const FALLBACK_SECTIONS: RailSection[] = FALLBACK_SECTIONS_RAW.map(
 	})
 );
 
-/**
- * One cached read per API process. No Overpass request is made on a map load;
- * the monthly job owns fetching and publishing the data.
- */
 function isRailSection(value: unknown): value is RailSection {
 	if (typeof value !== "object" || value === null) return false;
 	if (!("name" in value) || !("kind" in value) || !("location" in value))
@@ -480,29 +561,54 @@ function isRailSection(value: unknown): value is RailSection {
 	);
 }
 
+/**
+ * One cached read per API process. No Overpass request is made on a map load;
+ * the monthly job owns fetching and publishing the data.
+ */
 const SECTIONS_CACHE_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * The curated fallback stands in for a snapshot that has not been published
+ * yet, and the monthly job can publish one any day. Caching that stand-in for
+ * a month would hide the first real snapshot until the next restart.
+ */
+const FALLBACK_CACHE_MS = 10 * 60_000;
+
+type SectionsSnapshot = { sections: RailSection[]; published: boolean };
+
 let sectionsCache:
-	{ loadedAt: number; promise: Promise<RailSection[]> } | undefined;
+	{ loadedAt: number; published: boolean; sections: RailSection[] } | undefined;
+let sectionsRequest: Promise<SectionsSnapshot> | undefined;
 
 export async function getRailSections(): Promise<RailSection[]> {
-	if (sectionsCache && Date.now() - sectionsCache.loadedAt < SECTIONS_CACHE_MS)
-		return sectionsCache.promise;
+	const cached = sectionsCache;
+	if (cached) {
+		const ttl = cached.published ? SECTIONS_CACHE_MS : FALLBACK_CACHE_MS;
+		if (Date.now() - cached.loadedAt < ttl) return cached.sections;
+	}
 
-	const entry = { loadedAt: Date.now(), promise: loadRailSectionsSnapshot() };
-	sectionsCache = entry;
-	entry.promise.catch(() => {
-		if (sectionsCache === entry) sectionsCache = undefined;
-	});
+	// Concurrent callers share the in-flight load; a rejection clears it so the
+	// next caller tries again.
+	sectionsRequest ??= loadRailSectionsSnapshot()
+		.then((snapshot) => {
+			sectionsCache = { loadedAt: Date.now(), ...snapshot };
+			return snapshot;
+		})
+		.finally(() => {
+			sectionsRequest = undefined;
+		});
 
-	return entry.promise;
+	const snapshot = await sectionsRequest;
+
+	return snapshot.sections;
 }
 
-async function loadRailSectionsSnapshot(): Promise<RailSection[]> {
+async function loadRailSectionsSnapshot(): Promise<SectionsSnapshot> {
 	const response = await fetch(STATIC_SECTIONS_URL, {
 		signal: AbortSignal.timeout(10_000),
 	});
 	if (response.status === 404 && !process.env.RAIL_SECTIONS_URL) {
-		return FALLBACK_SECTIONS;
+		return { sections: FALLBACK_SECTIONS, published: false };
 	}
 
 	if (!response.ok)
@@ -517,5 +623,5 @@ async function loadRailSectionsSnapshot(): Promise<RailSection[]> {
 	if (!Array.isArray(data) || !data.every((section) => isRailSection(section)))
 		throw new Error("Track sections snapshot has invalid data");
 
-	return data;
+	return { sections: data, published: true };
 }
