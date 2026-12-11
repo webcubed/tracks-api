@@ -186,3 +186,12 @@ export function getJourneyIndexUrl(
 ): string {
 	return `https://github.com/webcubed/tracks-api/releases/download/latest-gtfs/${agency}_journey_${index}.parquet`;
 }
+
+/**
+ * One small `stop_id → route_id` table per feed, published with the same
+ * release. `stops?includeRoutes=true` would otherwise join every `stop_times`
+ * row to `trips` on the way to an answer.
+ */
+export function getRoutesByStopUrl(agency: AgencyId): string {
+	return `https://github.com/webcubed/tracks-api/releases/download/latest-gtfs/${agency}_routes_by_stop.parquet`;
+}

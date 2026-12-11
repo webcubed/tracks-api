@@ -1,7 +1,11 @@
 import type { AgencyId } from "@/constants";
 import { CALENDAR_FREE_FEEDS, getStaticFeedUrl } from "@/constants";
 import { runQuery } from "@/lib/parquet";
-import { childIds, directionIndex, resolveStop } from "@/services/network";
+import {
+	childIds,
+	directionIndexForShapes,
+	resolveStop,
+} from "@/services/network";
 
 export type Departure = {
 	route: string;
@@ -77,20 +81,25 @@ export async function getSchedule(
 	const stopIds = [id, ...childIds(index, id)];
 	const service = activeServices(agency, date);
 
-	const [departures, directions] = await Promise.all([
-		runQuery<DepartureRow>(
-			`SELECT t.trip_id, t.route_id, t.trip_headsign, t.shape_id, st.departure_time
-			 FROM read_parquet('${getStaticFeedUrl(agency, "stop_times")}') st
-			 JOIN read_parquet('${getStaticFeedUrl(agency, "trips")}') t ON t.trip_id = st.trip_id
-			 WHERE st.stop_id IN (${stopIds.map(() => "?").join(", ")})
-			   AND st.departure_time <> ''
-			   AND t.service_id IN (${service.sql})
-			 ORDER BY st.departure_time`,
-			...stopIds,
-			...service.parameters
-		),
-		directionIndex(agency),
-	]);
+	const departures = await runQuery<DepartureRow>(
+		`SELECT t.trip_id, t.route_id, t.trip_headsign, t.shape_id, st.departure_time
+		 FROM read_parquet('${getStaticFeedUrl(agency, "stop_times")}') st
+		 JOIN read_parquet('${getStaticFeedUrl(agency, "trips")}') t ON t.trip_id = st.trip_id
+		 WHERE st.stop_id IN (${stopIds.map(() => "?").join(", ")})
+		   AND st.departure_time <> ''
+		   AND t.service_id IN (${service.sql})
+		 ORDER BY st.departure_time`,
+		...stopIds,
+		...service.parameters
+	);
+	// Directions for the shapes these departures use: the all-shapes aggregate
+	// answered the same question by scanning every shape in the feed.
+	const directions = await directionIndexForShapes(
+		agency,
+		departures.flatMap((departure) =>
+			departure.shape_id ? [departure.shape_id] : []
+		)
+	);
 
 	return {
 		stop: { id: row.stop_id, name: row.stop_name },

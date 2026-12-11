@@ -62,4 +62,21 @@ for (const feed of feeds) {
 			ON t.trip_id = st.trip_id
 		ORDER BY st.trip_id, CAST(st.stop_sequence AS INTEGER)
 	) TO '${timelineIndex}' (FORMAT PARQUET);`);
+
+	// `stops?includeRoutes=true` needs which routes call where, and answering it
+	// from stop_times × trips meant a joining scan of millions of rows on every
+	// cold start. One small distinct table, built here, answers it directly.
+	const routesByStop = quote(
+		path.join(outputDir, `${feed}_routes_by_stop.parquet`)
+	);
+
+	// eslint-disable-next-line no-await-in-loop
+	await connection.run(`
+	COPY (
+		SELECT DISTINCT st.stop_id, t.route_id
+		FROM read_csv_auto('${quote(stopTimes)}', all_varchar=true) st
+		JOIN read_csv_auto('${quote(trips)}', all_varchar=true) t
+			ON t.trip_id = st.trip_id
+		ORDER BY st.stop_id, t.route_id
+	) TO '${routesByStop}' (FORMAT PARQUET);`);
 }

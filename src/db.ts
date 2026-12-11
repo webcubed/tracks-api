@@ -36,6 +36,9 @@ async function open(): Promise<DuckDBConnection> {
 	// Repeated journey rounds read the same remote Parquet footers; retain their
 	// metadata in DuckDB's per-connection object cache.
 	await db.run("PRAGMA enable_object_cache");
+	// Streams and scans stay in file order; insertion-order preservation keeps
+	// a whole result buffered, which is memory this host cannot spare.
+	await db.run("SET preserve_insertion_order=false");
 	console.info(
 		`[startup] DuckDB ready in ${((Date.now() - startedAt) / 1000).toFixed(1)}s; warming up static data for feeds now.`
 	);

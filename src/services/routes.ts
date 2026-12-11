@@ -2,6 +2,7 @@ import type { AgencyId } from "@/constants";
 import type { Routes } from "@/types/static";
 import type { RouteBranch, RouteVariant } from "./routeBranches";
 import { AGENCIES, getStaticFeedUrl } from "@/constants";
+import { simplifyLine } from "@/lib/geo";
 import { loadTable } from "@/lib/loadTable";
 import { memoize } from "@/lib/memoize";
 import { runQuery } from "@/lib/parquet";
@@ -21,6 +22,47 @@ const METERS_PER_DEGREE_LAT = 111_320;
 
 /** Regular branches; GTFS also carries short-lived reroutes for other routes. */
 const BRANCHED_SUBWAY_ROUTES = new Set(["A"]);
+
+/**
+ * Grand Central Madison stop ids per feed. A shape that ends there is the
+ * line a rider can actually board for Manhattan; a shape that ends at Penn
+ * Station instead draws the same branch into the wrong terminal. LIRR shapes
+ * end at the stop id in the timetable, so the endpoint is known per shape.
+ */
+const GRAND_CENTRAL_STOPS: Partial<Record<AgencyId, readonly string[]>> = {
+	lirr: ["349"],
+};
+
+/**
+ * One stop id list per route and terminal, for the shape pick below. Only
+ * feeds with a Grand Central terminal need it.
+ */
+async function terminalStopIds(
+	agency: AgencyId
+): Promise<Map<string, string[]>> {
+	const wanted = GRAND_CENTRAL_STOPS[agency];
+	if (!wanted) return new Map();
+	const rows = await loadTable(agency, "stops");
+	const names = new Map<string, string>();
+	for (const row of rows) names.set(row.stop_id, row.stop_name ?? "");
+	const found = new Map<string, string[]>();
+	for (const stopId of wanted) {
+		const name = names.get(stopId);
+		if (!name) continue;
+		const ids = rows
+			.filter((row) => row.stop_name === name)
+			.map((row) => row.stop_id);
+		if (ids.length > 0) found.set(stopId, ids);
+	}
+
+	return found;
+}
+
+/**
+ * How far a kept vertex may sit from the drawn line: a metre, below what any
+ * zoom this map offers can show, and a large fraction of the coordinate list.
+ */
+const SHAPE_TOLERANCE_METERS = 1;
 
 export type ApiRoute = {
 	id: string;
@@ -150,6 +192,13 @@ const tripIndex = memoize(async (agency: AgencyId) => {
 	// length on these overwhelmingly linear shapes. The LEFT JOINs keep routes
 	// that have trips but no usable shape, and ties fall back to the
 	// most-run variant and then the densest shape.
+	const terminalStops = await terminalStopIds(agency);
+	const terminalIds = [...terminalStops.values()].flat();
+	const terminalPlaceholders = terminalIds.map(() => "?").join(", ");
+	const terminalFilter =
+		terminalIds.length > 0
+			? `LEFT JOIN (SELECT DISTINCT trip_id FROM read_parquet('${getStaticFeedUrl(agency, "stop_times")}') WHERE stop_id IN (${terminalPlaceholders})) tg ON tg.trip_id = t.trip_id`
+			: "";
 	const rows = await runQuery<TripRow>(
 		`WITH shape_stats AS (
 			SELECT shape_id,
@@ -160,9 +209,10 @@ const tripIndex = memoize(async (agency: AgencyId) => {
 			GROUP BY shape_id
 		),
 		route_shapes AS (
-			SELECT route_id, shape_id, count(*) AS trips
-			FROM read_parquet('${tripsUrl}')
-			GROUP BY route_id, shape_id
+			SELECT t.route_id, t.shape_id, count(*) AS trips${terminalIds.length > 0 ? ", bool_or(tg.trip_id IS NOT NULL) AS serves_terminal" : ""}
+			FROM read_parquet('${tripsUrl}') t
+			${terminalFilter}
+			GROUP BY t.route_id, t.shape_id
 		),
 		-- Shapes within SPAN_SLACK of the route's widest are "full length" as far
 		-- as this pick is concerned; among them the busiest variant wins, which
@@ -171,6 +221,7 @@ const tripIndex = memoize(async (agency: AgencyId) => {
 		-- qualifies, so it keeps its place in the index without a line.
 		candidates AS (
 			SELECT rs.route_id, rs.shape_id, rs.trips, ss.span, ss.points,
+				${terminalIds.length > 0 ? "COALESCE(rs.serves_terminal, false) AS serves_terminal," : "false AS serves_terminal,"}
 				max(ss.span) OVER (PARTITION BY rs.route_id) AS widest
 			FROM route_shapes rs
 			LEFT JOIN shape_stats ss ON ss.shape_id = rs.shape_id
@@ -186,7 +237,14 @@ const tripIndex = memoize(async (agency: AgencyId) => {
 						-- their own phantom "shape", and on routes like the
 						-- 4, 6, 7, D and G that group outnumbers every real one.
 						-- Ranking it first drew no line at all for those routes.
-						ORDER BY span IS NULL, trips DESC, span DESC, points DESC, shape_id
+						--
+						-- Terminal first: a full-length Grand Central shape beats a
+						-- busier Penn Station shape of the same branch, because the
+						-- drawn line must end where the trains end. Port Washington
+						-- runs 101 trips to Penn against 62 to Grand Central, and
+						-- trip count alone drew the red line into Penn and left
+						-- Grand Central with no line at all.
+						ORDER BY span IS NULL, serves_terminal DESC, trips DESC, span DESC, points DESC, shape_id
 					) AS rank
 				FROM candidates
 				WHERE span IS NULL OR span >= widest - ${SPAN_SLACK}
@@ -196,7 +254,8 @@ const tripIndex = memoize(async (agency: AgencyId) => {
 		SELECT t.route_id, CAST(s.shape_pt_lon AS DOUBLE) AS lon, CAST(s.shape_pt_lat AS DOUBLE) AS lat
 		FROM representative t
 		LEFT JOIN read_parquet('${shapesUrl}') s ON s.shape_id = t.shape_id
-		ORDER BY t.route_id, CAST(s.shape_pt_sequence AS INTEGER)`
+		ORDER BY t.route_id, CAST(s.shape_pt_sequence AS INTEGER)`,
+		...terminalIds
 	);
 
 	const routes = new Set<string>();
@@ -280,12 +339,17 @@ function toApi(
 		type: AGENCIES[agency].mode,
 		color: hex(row.route_color),
 		textColor: hex(row.route_text_color),
-		shape: points ? { type: "LineString", coordinates: points } : undefined,
+		shape: points
+			? {
+					type: "LineString",
+					coordinates: simplifyLine(points, SHAPE_TOLERANCE_METERS),
+				}
+			: undefined,
 		...(branches?.length
 			? {
 					branches: branches.map((coordinates) => ({
 						type: "LineString" as const,
-						coordinates,
+						coordinates: simplifyLine(coordinates, SHAPE_TOLERANCE_METERS),
 					})),
 				}
 			: {}),

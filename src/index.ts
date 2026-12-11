@@ -13,10 +13,11 @@ import { AGENCY_IDS, getJourneyIndexUrl } from "./constants";
 import { experimental } from "./experimental";
 import { missingB2Env } from "./lib/b2";
 import { loadTable } from "./lib/loadTable";
-import { clearMemoized } from "./lib/memoize";
+import { refreshMemoized } from "./lib/memoize";
 import { cachedParquet } from "./lib/parquetCache";
 import { today } from "./lib/time";
 import { clearFrequencyCache, getBusFrequency } from "./services/analytics";
+import { getFeedIndex } from "./services/journey/feedIndex";
 import { getStations } from "./services/network";
 import { getRoutes } from "./services/routes";
 import { v1 } from "./v1";
@@ -51,13 +52,42 @@ const port =
 	Number.isInteger(requestedPort) && requestedPort > 0 ? requestedPort : 3000;
 const startupStartedAt = Date.now();
 
-// Static tables are small; warm them sequentially so DuckDB never allocates
-// eight concurrent hash/window buffers at once on 512 MB hosts (e.g. Render free tier).
+/**
+ * Journey index files fetched at once. These are downloads, not queries, so
+ * concurrency is a straight win here: sixteen 9–20 MB files instead of one at
+ * a time.
+ */
+const INDEX_CONCURRENCY = 4;
+
+/** Run `task` for every item with at most `limit` in flight. */
+async function forEachLimit<T>(
+	items: readonly T[],
+	limit: number,
+	task: (item: T) => Promise<void>
+): Promise<void> {
+	let cursor = 0;
+	const workers = Array.from(
+		{ length: Math.min(limit, items.length) },
+		async () => {
+			for (;;) {
+				const index = cursor;
+				cursor += 1;
+				const item = items[index];
+				if (item === undefined) return;
+				// eslint-disable-next-line no-await-in-loop -- bounded worker pool
+				await task(item);
+			}
+		}
+	);
+
+	await Promise.all(workers);
+}
+
 async function warmStatic(phase: "startup" | "refresh"): Promise<void> {
 	const warmupStartedAt = Date.now();
 	const firstBootNote =
 		phase === "startup"
-			? " First boot commonly takes ~10 seconds while remote data is loaded sequentially."
+			? " First boot takes a few seconds while remote data is fetched."
 			: "";
 
 	console.info(
@@ -69,6 +99,8 @@ async function warmStatic(phase: "startup" | "refresh"): Promise<void> {
 		console.info(`[${phase}] ${id}: loading agency and route data`);
 
 		try {
+			// Queries serialize on the shared DuckDB connection, so warming feeds
+			// concurrently only queues the same work: measured 14.3s either way.
 			// eslint-disable-next-line no-await-in-loop
 			await Promise.all([
 				loadTable(id, "agency"),
@@ -108,11 +140,28 @@ async function warmJourneyIndexes(): Promise<void> {
 	const startedAt = Date.now();
 	console.info("[startup] Warming journey timetable indexes");
 
-	for (const feed of AGENCY_IDS) {
-		for (const index of ["boarding", "timeline"] as const) {
-			// eslint-disable-next-line no-await-in-loop
-			await cachedParquet(getJourneyIndexUrl(feed, index));
+	// Only timeline feeds the in-memory index; boarding serves the DuckDB
+	// fallback, which downloads it on demand.
+	const jobs = AGENCY_IDS.map((feed) => ({ feed, index: "timeline" as const }));
+	await forEachLimit(jobs, INDEX_CONCURRENCY, async ({ feed, index }) => {
+		await cachedParquet(getJourneyIndexUrl(feed, index));
+	});
+
+	// Build subway+lirr in the background at boot; bus indexes build on first
+	// plan that needs them. Holding every feed at once topped 685 MB peak RSS
+	// on a 512 MB host; subway+lirr alone is ~40 MB of typed arrays.
+	const buildAll = async (): Promise<void> => {
+		for (const feed of AGENCY_IDS) {
+			if (feed !== "subway" && feed !== "lirr") continue;
+			// eslint-disable-next-line no-await-in-loop -- builds stay sequential
+			await getFeedIndex(feed);
 		}
+	};
+
+	if (process.env.JOURNEY_INDEX_PREWARM === "1") {
+		await buildAll();
+	} else {
+		void buildAll();
 	}
 
 	console.info(
@@ -150,15 +199,16 @@ async function refreshFrequency(): Promise<void> {
 	await warmFrequency("refresh");
 }
 
-// Spec: static tables refresh hourly. Clear-then-warm means requests during
-// the ~10s reload wait for fresh data rather than serving yesterday's tables.
-// honey: a failed refresh leaves the caches empty; the next request retries
-// through memoize's self-eviction instead of serving stale rows.
+// Spec: static tables refresh hourly. The refresh swaps values in the
+// background (refreshMemoized): riders keep reading the previous shapes
+// while fresh ones download, so an hourly tick never shows as a stall.
+// A failed refresh keeps the old copy; the next request retries through
+// memoize's self-eviction instead of serving stale rows forever.
 // The bus rhythm follows the same tick, on its own DuckDB connection: sharing
 // the live one cost a live request about 0.6 s of queue time and stretched the
 // scan itself, so the rebuild now runs beside it instead of in front of it.
 setInterval(() => {
-	clearMemoized();
+	refreshMemoized();
 	warmStatic("refresh")
 		.then(warmJourneyIndexes)
 		.then(refreshFrequency)
@@ -218,13 +268,19 @@ function startRecording(): void {
 startRecording();
 /** Both caches are optional infrastructure: readiness never waits on them. */
 async function warmInBackground(): Promise<void> {
+	// Frequency first: its second DuckDB peaks while subway+lirr indexes are
+	// still trivial. Building indexes first overlapped both peaks (~602 MB).
+	try {
+		await warmFrequency();
+	} catch (error) {
+		console.error("bus timetable rhythm warmup failed:", error);
+	}
+
 	try {
 		await warmJourneyIndexes();
 	} catch (error) {
 		console.error("journey timetable warmup failed:", error);
 	}
-
-	await warmFrequency();
 }
 
 // eslint-disable-next-line unicorn/prefer-top-level-await -- readiness must not wait on timetable downloads

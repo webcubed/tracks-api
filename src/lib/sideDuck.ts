@@ -98,6 +98,7 @@ async function open(options: SideDuckOptions): Promise<DuckDBConnection> {
 		threads: "1",
 	});
 	const handle = await instance.connect();
+	await handle.run("SET preserve_insertion_order=false");
 	if (options.remote) {
 		await handle.run("INSTALL httpfs");
 		await handle.run("LOAD httpfs");

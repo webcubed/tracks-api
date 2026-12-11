@@ -11,3 +11,4 @@ data/extracted/*
 !data/raw/.gitkeep
 !data/extracted/.gitkeep
 tsconfig.tsbuildinfo
+.tmp/

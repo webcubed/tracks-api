@@ -6,6 +6,7 @@ import type {
 } from "@/services/journey/types";
 import type { ResolvedStopIds } from "@/services/stops";
 import { distanceMeters } from "@/lib/geo";
+import { memoize } from "@/lib/memoize";
 import { clockSeconds } from "@/lib/time";
 import { admit, drainWalks } from "@/services/journey/labels";
 import { rankDestinations, renderItineraries } from "@/services/journey/render";
@@ -38,15 +39,17 @@ export type {
  * (rides only) and `steps` (ordered rides + explicit walk/transfer steps) are
  * returned on every itinerary.
  */
-export async function planJourney(
+type PlanOptions = {
+	date: string;
+	time: string;
+	preference?: JourneyPreference;
+	modes?: ReadonlySet<JourneyMode>;
+};
+
+async function plan(
 	from: ResolvedStopIds,
 	to: ResolvedStopIds,
-	options: {
-		date: string;
-		time: string;
-		preference?: JourneyPreference;
-		modes?: ReadonlySet<JourneyMode>;
-	}
+	options: PlanOptions
 ): Promise<ApiJourney> {
 	const { date, time, preference = "fastest", modes } = options;
 	const base = {
@@ -99,16 +102,74 @@ export async function planJourney(
 	});
 	drainWalks(search);
 
+	const startedAt = performance.now();
 	// Rounds must run in order: each one rides from the labels the previous
 	// round produced, so the awaits are the algorithm.
 	for (let round = 1; round <= MAX_RIDES; round++) {
 		// eslint-disable-next-line no-await-in-loop
 		const added = await boardRound(search, round, feeds, date);
+		if (process.env.TRACKS_DEBUG_TIME === "1") {
+			console.info(
+				`[journey] round ${round}: +${added} labels, ${Math.round(performance.now() - startedAt)}ms total`
+			);
+		}
+
 		if (added === 0) break;
 	}
 
-	return {
-		...base,
-		itineraries: await renderItineraries(rankDestinations(search, preference)),
-	};
+	const renderStartedAt = performance.now();
+	const itineraries = await renderItineraries(
+		rankDestinations(search, preference)
+	);
+	if (process.env.TRACKS_DEBUG_TIME === "1") {
+		console.info(
+			`[journey] render ${Math.round(performance.now() - renderStartedAt)}ms, plan ${Math.round(performance.now() - startedAt)}ms, ${itineraries.length} itineraries`
+		);
+	}
+
+	return { ...base, itineraries };
+}
+
+/**
+ * A request scans 11-13 timetable windows and rides every trip it finds, and a
+ * single scan's rows are tens of megabytes, so scans cannot all be held at
+ * once on a 512 MB host. The rendered answer is ~10 KB and is fully determined
+ * by the endpoints, date, time and filters (the planner reads the static
+ * timetable only), so repeats and concurrent identical searches reuse it.
+ *
+ * The key buckets time to the scan's own five-minute window (see
+ * services/journey/scan.ts), so 14:32:10 and 14:32:45 share one plan instead
+ * of two. The first departure a rider can catch depends on the exact second,
+ * however, so the returned itineraries are good from the bucket start until
+ * the next departure passes: that is the answer a rider asked for when they
+ * tapped within this bucket.
+ */
+const planMemo = memoize(plan, 5 * 60_000, 64, (from, to, options) =>
+	JSON.stringify([
+		from.agency,
+		from.stop.id,
+		to.agency,
+		to.stop.id,
+		options.date,
+		bucketTime(options.time),
+		options.preference ?? "fastest",
+		[...(options.modes ?? [])].toSorted(),
+	])
+);
+
+/** Five minute bucket start of an `HH:MM:SS` clock. */
+function bucketTime(time: string): string {
+	const seconds = clockSeconds(time);
+	const bucket = Math.floor(seconds / 300) * 300;
+	const hours = Math.floor(bucket / 3600);
+	const minutes = Math.floor((bucket % 3600) / 60);
+	return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:00`;
+}
+
+export async function planJourney(
+	from: ResolvedStopIds,
+	to: ResolvedStopIds,
+	options: PlanOptions
+): Promise<ApiJourney> {
+	return planMemo(from, to, options);
 }

@@ -25,7 +25,7 @@ stops.get("/", optionalAgency, async (c) => {
 
 	const includeRoutes = c.req.query("includeRoutes") !== "false";
 	const data = await getStops(
-		c.get("agency"),
+		c.get("agencies"),
 		route,
 		parsed.near,
 		includeRoutes

@@ -11,6 +11,11 @@ import { memoize } from "@/lib/memoize";
 import { runQuery } from "@/lib/parquet";
 import { cachedParquet } from "@/lib/parquetCache";
 import { clockOf, clockSeconds } from "@/lib/time";
+import {
+	activeServiceSet,
+	getFeedIndex,
+	tripsFromIndex,
+} from "@/services/journey/feedIndex";
 import { admit, cellKey, drainWalks } from "@/services/journey/labels";
 import {
 	MAX_ITINERARIES,
@@ -28,11 +33,61 @@ import { activeServices } from "@/services/schedule";
 const MAX_BUS_FRONTIER_STATIONS = 48;
 
 /**
+ * Same cap for the subway. One ride admits up to six labels per station, so
+ * after two rounds the frontier holds thousands of labels over more than a
+ * thousand stops. The next scan then pulls every boardable subway trip (about
+ * 30,000 rows) to serve a handful of stations worth keeping. Keeping the
+ * earliest arrivals per station cuts that scan to a few hundred boardable
+ * trips; labels arrive in time order through the rounds, so the earliest
+ * labels at a station are the ones that can still win a trip.
+ */
+const MAX_SUBWAY_FRONTIER_STATIONS = 96;
+/** Labels kept per station in the capped frontier, so one station cannot
+ * spend the whole budget on route patterns nobody boards. */
+const MAX_FRONTIER_LABELS_PER_STATION = 2;
+
+/**
  * Once we have at least `MAX_ITINERARIES` destination arrivals, prune frontier
  * labels that are already past `earliestDestinationArrival + SLACK_S` so late
  * rounds don't keep scanning unreachable branches.
  */
 const DESTINATION_PRUNE_SLACK_S = 4200;
+
+/**
+ * Stop scanning once five destination arrivals exist and every non-destination
+ * label arrives after the fifth one. A later label cannot beat the five we hold,
+ * and it can only tie by walking, which the walk drain has already applied.
+ * This ends the fourth round early on most city trips: the scan used to spend
+ * seconds boarding trains that start after the answer was already fixed.
+ */
+function hasFinalArrivals(search: Search): boolean {
+	const dest = search.labels.get(search.destKey);
+	if (!dest || dest.length < MAX_ITINERARIES) return false;
+	const fifth = dest.map((label) => label.arrival).toSorted((a, b) => a - b)[
+		MAX_ITINERARIES - 1
+	];
+	if (fifth === undefined) return false;
+	for (const [key, labels] of search.labels) {
+		if (key === search.destKey) continue;
+		for (const label of labels) {
+			if (label.arrival <= fifth) return false;
+		}
+	}
+
+	return true;
+}
+
+/** The plan's start time, from the zero-ride origin labels. */
+function searchStart(search: Search): number {
+	let start = Number.POSITIVE_INFINITY;
+	for (const labels of search.labels.values()) {
+		for (const label of labels) {
+			if (label.rides === 0 && label.arrival < start) start = label.arrival;
+		}
+	}
+
+	return Number.isFinite(start) ? start : 0;
+}
 
 function hasEnoughDestinationArrivals(search: Search): boolean {
 	const destLabels = search.labels.get(search.destKey);
@@ -109,7 +164,7 @@ export async function boardRound(
 	feeds: readonly AgencyId[],
 	date: string
 ): Promise<number> {
-	if (round >= 4 && hasEnoughDestinationArrivals(search)) return 0;
+	if (hasFinalArrivals(search)) return 0;
 
 	const frontierByFeed = collectRoundFrontier(
 		search,
@@ -137,12 +192,27 @@ export async function boardRound(
 		if (activeFrontier.length === 0) continue;
 
 		// eslint-disable-next-line no-await-in-loop
-		const scan = await planFeed(feed, activeFrontier, date);
+		const scan = await planFeed(
+			feed,
+			activeFrontier,
+			date,
+			searchStart(search)
+		);
 		if (!scan) continue;
+
+		if (process.env.TRACKS_DEBUG_TIME === "1") {
+			console.info(
+				`[journey] round=${round} ${feed} frontier=${frontier.length}`
+			);
+		}
 
 		for (const rows of scan.trips.values()) {
 			added += rideTrip(search, { ...scan, rows, round });
 		}
+
+		// Five arrivals are settled. Do not scan the next feed in this round:
+		// its labels start after the fifth arrival and cannot change the answer.
+		if (hasFinalArrivals(search)) break;
 	}
 
 	drainWalks(search);
@@ -163,7 +233,8 @@ type FeedScan = {
 async function planFeed(
 	feed: AgencyId,
 	frontierInFeed: Label[],
-	date: string
+	date: string,
+	planStart: number
 ): Promise<FeedScan | undefined> {
 	const byStation = new Map<string, Label[]>();
 	for (const label of frontierInFeed) {
@@ -172,22 +243,44 @@ async function planFeed(
 		else byStation.set(label.station, [label]);
 	}
 
+	const keepStations = (stations: string[], cap: number): string[] =>
+		stations.length <= cap
+			? stations
+			: stations
+					.toSorted((a, b) => {
+						const minA = Math.min(
+							...(byStation.get(a)?.map((label) => label.arrival) ?? [Infinity])
+						);
+						const minB = Math.min(
+							...(byStation.get(b)?.map((label) => label.arrival) ?? [Infinity])
+						);
+						return minA - minB;
+					})
+					.slice(0, cap);
+
 	let stationKeys = [...byStation.keys()];
-	if (
-		feed.startsWith("bus_") &&
-		stationKeys.length > MAX_BUS_FRONTIER_STATIONS
-	) {
-		stationKeys = stationKeys
-			.toSorted((a, b) => {
-				const minA = Math.min(
-					...(byStation.get(a)?.map((l) => l.arrival) ?? [Infinity])
+	const cap = feed.startsWith("bus_")
+		? MAX_BUS_FRONTIER_STATIONS
+		: feed === "subway"
+			? MAX_SUBWAY_FRONTIER_STATIONS
+			: Number.POSITIVE_INFINITY;
+	stationKeys = keepStations(stationKeys, cap);
+
+	// Keep only the earliest labels at each kept station. Extra labels at the
+	// same station ride the same trains later, so they only multiply the work
+	// in rideTrip without reaching anywhere new.
+	if (Number.isFinite(cap)) {
+		for (const station of stationKeys) {
+			const labels = byStation.get(station);
+			if (labels && labels.length > MAX_FRONTIER_LABELS_PER_STATION) {
+				byStation.set(
+					station,
+					labels
+						.toSorted((a, b) => a.arrival - b.arrival)
+						.slice(0, MAX_FRONTIER_LABELS_PER_STATION)
 				);
-				const minB = Math.min(
-					...(byStation.get(b)?.map((l) => l.arrival) ?? [Infinity])
-				);
-				return minA - minB;
-			})
-			.slice(0, MAX_BUS_FRONTIER_STATIONS);
+			}
+		}
 	}
 
 	const earliest = Math.min(...frontierInFeed.map((label) => label.arrival));
@@ -200,13 +293,42 @@ async function planFeed(
 	// Timetable rows are minute-granularity. Expand each search window to
 	// five-minute boundaries so nearby requests reuse the same remote scan;
 	// rideTrip still checks every departure against the exact label time.
-	const windowSpan = feed.startsWith("bus_") ? 5400 : WINDOW_S;
+	//
+	// Rail windows anchor to the plan start: one window covers every round
+	// and nearby plans share the round-1 scan, instead of a fresh scan per
+	// round. The far edge still spans this round's frontier, or late
+	// boardings fall out of the window.
+	// The timeline cache key is that window.
+	const WINDOW_BUCKET_S = 900;
+	const isBus = feed.startsWith("bus_");
+	const windowSpan = isBus ? 5400 : WINDOW_S;
+	const anchor = isBus
+		? earliest - TRANSFER_S
+		: Math.min(earliest - TRANSFER_S, planStart);
+	const farEdge = isBus ? anchor + windowSpan : earliest + windowSpan;
 	const window = {
-		min: Math.max(0, Math.floor((earliest - TRANSFER_S) / 300) * 300),
-		max: Math.ceil((earliest + windowSpan) / 300) * 300,
+		min: Math.max(0, Math.floor(anchor / WINDOW_BUCKET_S) * WINDOW_BUCKET_S),
+		max: Math.ceil(farEdge / WINDOW_BUCKET_S) * WINDOW_BUCKET_S,
 	};
-	const trips = await timelines(feed, ids, activeServices(feed, date), window);
+	const scanStartedAt = performance.now();
+	const service = activeServices(feed, date);
+	const index = await getFeedIndex(feed);
+	let trips: Map<string, TimelineRow[]>;
+	if (index) {
+		// In-memory index hit: a stop lookup, not a DuckDB scan.
+		const activeSet = await activeServiceSet(feed, service);
+		trips = tripsFromIndex(index, ids, window, activeSet);
+	} else {
+		trips = await timelines(feed, ids, service, window);
+	}
+
+	const scannedAt = performance.now();
 	const stationOf = await stationIndexByStop(feed, trips);
+	if (process.env.TRACKS_DEBUG_TIME === "1") {
+		console.info(
+			`[journey] ${feed} stops=${ids.length} w=${window.min}-${window.max} timelines=${Math.round(scannedAt - scanStartedAt)}ms refs=${Math.round(performance.now() - scannedAt)}ms trips=${trips.size}`
+		);
+	}
 
 	return { feed, byStation, trips, stationOf };
 }
@@ -265,6 +387,10 @@ function rideTrip(search: Search, scan: RideScan): number {
 			const ref = stationOf.get(row.stop_id);
 			if (!ref?.location) continue;
 
+			// The intermediate stops are rendered only for the few labels
+			// that reach an itinerary, so carry the slice bounds and build
+			// the list at render time. Building it per admitted label cost
+			// most of a round's time on long subway trips.
 			const accepted = admit(search, {
 				feed,
 				station: ref.id,
@@ -289,13 +415,8 @@ function rideTrip(search: Search, scan: RideScan): number {
 						alightStop: row.stop_id,
 						alightTime: row.arrival_time,
 						stops: index - boardIndex,
-						intermediateStops: rows
-							.slice(boardIndex + 1, index)
-							.filter((stop) => stop.arrival_time !== "")
-							.map((stop) => ({
-								id: stop.stop_id,
-								time: stop.arrival_time,
-							})),
+						intermediateStops: [],
+						intermediateSlice: { rows, from: boardIndex + 1, to: index },
 					},
 					from: boardLabel,
 				},
@@ -438,11 +559,13 @@ const timelines = memoize(
 		return trips;
 	},
 	5 * 60_000,
-	// Each entry holds every stop row of every boardable trip in a window —
-	// tens of megabytes for a wide bus scan — so the cache is capped low. A
-	// journey shares its scans across rounds; later ones miss and rescan rather
-	// than hold the peak footprint of a 512 MB host hostage.
-	6
+	// Cache entries are keyed by feed, stops, service and window, so one plan
+	// holds at most four rounds times eight feeds. The old cap of six evicted
+	// the subway scan inside the same plan, forcing a second 30,000-row scan
+	// for a frontier that sat next to the first one's window. Sixteen entries
+	// keep one plan's scans and the most recent other plans without holding a
+	// whole city of bus scans at once.
+	16
 );
 
 /** Platform rows to the station they belong to, resolved in one batch. */

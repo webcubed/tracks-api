@@ -1,5 +1,6 @@
 import type { AgencyTableMap } from "@/constants";
 import type { TableMap } from "@/types/static";
+import type { DuckDBDataChunk } from "@duckdb/node-api";
 import { getStaticFeedUrl } from "@/constants";
 import { getDb } from "@/db";
 
@@ -24,6 +25,7 @@ export async function runQuery<T>(
 	...parameters: string[]
 ): Promise<T[]> {
 	const run = async (): Promise<T[]> => {
+		const startedAt = performance.now();
 		const db = await getDb();
 		const reader = await db.runAndReadAll(sql, parameters);
 		await reader.readAll();
@@ -31,7 +33,14 @@ export async function runQuery<T>(
 		// DuckDB's row type carries nothing the compiler can check against; `T`
 		// is the caller's claim about the SELECT.
 		// eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-		return rows as T[];
+		const result = rows as T[];
+		if (process.env.TRACKS_DEBUG_TIME === "1") {
+			console.info(
+				`[query] ${Math.round(performance.now() - startedAt)}ms ${result.length}r ${sql.split("\n").join(" ").slice(0, 150)}`
+			);
+		}
+
+		return result;
 	};
 
 	const task = queryTail.then(run, run);
@@ -41,6 +50,32 @@ export async function runQuery<T>(
 	);
 
 	return task;
+}
+
+/**
+ * Stream a query one DuckDB chunk at a time, on the same serialized
+ * connection as `runQuery`. The journey index build reads a whole timeline
+ * this way: column values only, never a row object per row, so a full feed
+ * lands in typed arrays instead of a multi-gigabyte object graph.
+ */
+export async function runStream(
+	sql: string,
+	parameters: string[],
+	visit: (chunk: DuckDBDataChunk) => void
+): Promise<void> {
+	const run = async (): Promise<void> => {
+		const db = await getDb();
+		const result = await db.stream(sql, parameters);
+		for await (const chunk of result) visit(chunk);
+	};
+
+	const task = queryTail.then(run, run);
+	queryTail = task.then(
+		() => undefined,
+		() => undefined
+	);
+
+	await task;
 }
 
 export async function queryTable<

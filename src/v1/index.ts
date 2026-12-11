@@ -1,5 +1,8 @@
 import { FeedError } from "@/services/realtime";
+import { cacheControl } from "@/v1/cache";
 import { Hono } from "hono";
+import { compress } from "hono/compress";
+import { etag } from "hono/etag";
 import { agencies } from "./routes/agencies";
 import { alerts } from "./routes/alerts";
 import { analytics } from "./routes/analytics";
@@ -11,6 +14,13 @@ import { stops } from "./routes/stops";
 import { vehicles } from "./routes/vehicles";
 
 export const v1 = new Hono();
+// Compression first (outermost): routes, stops and vehicle JSON shrink by
+// roughly three quarters on the wire. The edge compressed some paths already;
+// the origin now owns it, whatever sits in front.
+v1.use("*", compress());
+// Cache metadata first so it also decorates the 304 `etag` produces below.
+v1.use("*", cacheControl);
+v1.use("*", etag());
 v1.route("/agencies", agencies);
 v1.route("/routes", routes);
 v1.route("/stops", stops);

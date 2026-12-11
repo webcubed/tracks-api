@@ -91,6 +91,9 @@ export type LegDesc = {
 	alightTime: string;
 	stops: number;
 	intermediateStops: Array<{ id: string; time: string }>;
+	/** Slice of the trip's timeline to build `intermediateStops` from at
+	 * render time; empty once built. */
+	intermediateSlice?: { rows: TimelineRow[]; from: number; to: number };
 };
 
 export type WalkDesc = {

@@ -7,7 +7,7 @@ import type {
 	FeedTripUpdate,
 } from "@/types/realtime";
 import { clockSeconds, today } from "@/lib/time";
-import { directionIndex, getStopRefs } from "@/services/network";
+import { directionIndexForShapes, getStopRefs } from "@/services/network";
 import { fetchRealtime, isoNewYork, lookupTrips } from "@/services/realtime";
 import { getSchedule } from "@/services/schedule";
 import { resolveStopIds } from "@/services/stops";
@@ -89,11 +89,18 @@ export async function getArrivals(
 		terminalIds.length > 0
 			? await getStopRefs(agency, terminalIds)
 			: new Map<string, StopRef | undefined>();
+	// Direction comes from the shape, so ask about the shapes in this answer
+	// rather than aggregating every shape in the feed.
+	const shapeIds = candidates.flatMap((candidate) => {
+		const shapeId = trips.get(candidate.tripId)?.shapeId;
+
+		return shapeId ? [shapeId] : [];
+	});
 	const [schedule, directions] = await Promise.all([
 		candidates.some((candidate) => !trips.has(candidate.tripId))
 			? getSchedule(stopId, today())
 			: Promise.resolve(undefined),
-		directionIndex(agency),
+		directionIndexForShapes(agency, shapeIds),
 	]);
 
 	const arrivals = candidates

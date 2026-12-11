@@ -13,7 +13,7 @@ import { createSideDuck } from "@/lib/sideDuck";
  */
 const archive = createSideDuck({
 	label: "archive",
-	memoryLimit: process.env.ARCHIVE_DUCKDB_MEMORY_LIMIT ?? "128MB",
+	memoryLimit: process.env.ARCHIVE_DUCKDB_MEMORY_LIMIT ?? "64MB",
 	remote: false,
 	shared: process.env.ARCHIVE_DUCKDB === "shared",
 });

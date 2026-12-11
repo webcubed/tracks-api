@@ -16,6 +16,10 @@ import { clockOf, clockSeconds } from "@/lib/time";
 import { MAX_ITINERARIES } from "@/services/journey/types";
 import { directionIndexForShapes, getStopRefs } from "@/services/network";
 
+/** Per transfer, in seconds of perceived time, so a direct train that
+ * lands up to 30 minutes after a one-change option still wins `fastest`. */
+const TRANSFER_PENALTY_S = 1800;
+
 function compareByPreference(
 	a: { draft: ItineraryDraft; arrival: number },
 	b: { draft: ItineraryDraft; arrival: number },
@@ -38,6 +42,9 @@ function compareByPreference(
 	}
 
 	return (
+		a.arrival +
+			TRANSFER_PENALTY_S * Math.max(0, a.draft.legs.length - 1) -
+			(b.arrival + TRANSFER_PENALTY_S * Math.max(0, b.draft.legs.length - 1)) ||
 		a.arrival - b.arrival ||
 		a.draft.legs.length - b.draft.legs.length ||
 		a.draft.walkSeconds - b.draft.walkSeconds
@@ -206,6 +213,23 @@ function itineraryFrom(
 	};
 }
 
+function intermediateStopsOf(
+	leg: LegDesc
+): Array<{ id: string; time: string }> {
+	if (!leg.intermediateSlice) return leg.intermediateStops;
+	const { rows, from, to } = leg.intermediateSlice;
+	const built: Array<{ id: string; time: string }> = [];
+	for (let index = from; index < to; index++) {
+		const row = rows[index];
+		if (row && row.arrival_time !== "")
+			built.push({ id: row.stop_id, time: row.arrival_time });
+	}
+
+	leg.intermediateStops = built;
+	delete leg.intermediateSlice;
+	return built;
+}
+
 function collectDraftEntities(drafts: readonly ItineraryDraft[]): {
 	stopsByAgency: Map<AgencyId, Set<string>>;
 	shapesByAgency: Map<AgencyId, Set<string>>;
@@ -239,7 +263,7 @@ function collectDraftEntities(drafts: readonly ItineraryDraft[]): {
 			if (step.kind === "ride") {
 				addStop(step.leg.agency, step.leg.boardStop);
 				addStop(step.leg.agency, step.leg.alightStop);
-				for (const stop of step.leg.intermediateStops)
+				for (const stop of intermediateStopsOf(step.leg))
 					addStop(step.leg.agency, stop.id);
 				addShape(step.leg.agency, step.leg.shapeId);
 			} else {
@@ -360,7 +384,7 @@ function renderLeg(
 		direction: directionsByAgency.get(leg.agency)?.get(leg.shapeId ?? "") ?? "",
 		tripId: leg.tripId,
 		stops: leg.stops,
-		intermediateStops: leg.intermediateStops.map((stop) => {
+		intermediateStops: intermediateStopsOf(leg).map((stop) => {
 			const ref = refs?.get(stop.id);
 			return {
 				id: ref?.id ?? stop.id,

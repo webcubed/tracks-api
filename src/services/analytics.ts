@@ -552,7 +552,7 @@ const frequencyMemo = new Map<string, Promise<FrequencyReport | undefined>>();
  */
 const frequency = createSideDuck({
 	label: "frequency",
-	memoryLimit: process.env.FREQUENCY_DUCKDB_MEMORY_LIMIT ?? "128MB",
+	memoryLimit: process.env.FREQUENCY_DUCKDB_MEMORY_LIMIT ?? "32MB",
 	remote: true,
 	shared: process.env.FREQUENCY_DUCKDB === "shared",
 });

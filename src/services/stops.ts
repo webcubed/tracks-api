@@ -7,6 +7,7 @@ import {
 	childIds,
 	getStopRef,
 	resolveStop,
+	routesForStops,
 	stopIndex,
 } from "@/services/network";
 
@@ -51,48 +52,129 @@ function toApi(
 	return stop;
 }
 
+type Candidate = { feed: AgencyId; row: Stops; distance?: number };
+
+function locationOf(row: Stops): { lat: number; lon: number } {
+	return { lat: Number(row.stop_lat), lon: Number(row.stop_lon) };
+}
+
+/**
+ * Stations and standalone stops, straight from the stops table. This is what
+ * every listing and every proximity search starts from: the routes-per-stop
+ * join is a separate question, asked later (or not at all).
+ */
+async function topLevelStops(feeds: readonly AgencyId[]): Promise<Candidate[]> {
+	const rowsPerFeed = await Promise.all(
+		feeds.map(async (feed) => loadTable(feed, "stops"))
+	);
+
+	return feeds.flatMap((feed, index) =>
+		rowsPerFeed[index].flatMap((row) =>
+			row.parent_station ? [] : [{ feed, row }]
+		)
+	);
+}
+
+/** The stops one route serves; the only filter that needs the route index. */
+async function routeStops(
+	feeds: readonly AgencyId[],
+	route: string
+): Promise<Candidate[]> {
+	const indexes = await Promise.all(feeds.map(async (feed) => stopIndex(feed)));
+
+	return feeds.flatMap((feed, position) => {
+		const feedIndex = indexes[position];
+
+		return feedIndex.topLevel.flatMap((row) =>
+			feedIndex.routes.get(row.stop_id)?.has(route) ? [{ feed, row }] : []
+		);
+	});
+}
+
+/**
+ * Stops for one feed or several (`?agency=subway,lirr`), optionally narrowed to
+ * a route or to a radius around a point.
+ *
+ * Ranking a proximity search needs coordinates, not the routes calling at every
+ * stop in the city: the distance filter runs before any route lookup, and then
+ * only the stops being returned get one. Building all eight feeds' route
+ * indexes for a radius answer cost ten seconds on a cold host.
+ */
 export async function getStops(
-	agency?: AgencyId,
+	agencies: readonly AgencyId[] | undefined,
 	route?: string,
 	near?: Proximity,
 	includeRoutes = true
 ): Promise<ApiStop[]> {
-	const feeds = agency ? [agency] : AGENCY_IDS;
-	const stops: ApiStop[] = [];
+	const feeds = agencies && agencies.length > 0 ? agencies : AGENCY_IDS;
+	let candidates = route
+		? await routeStops(feeds, route)
+		: await topLevelStops(feeds);
 
-	if (!includeRoutes && !route) {
-		// The live network map needs stop geometry and names, not the routes-per-
-		// stop join (which scans every trip and stop_time file). Its route shapes
-		// arrive in the separate /routes request; detail panels load route lists
-		// lazily from /stops/:id when a station is selected.
-		const rowsPerFeed = await Promise.all(
-			feeds.map(async (feed) => loadTable(feed, "stops"))
-		);
-		for (const [index, feed] of feeds.entries())
-			for (const row of rowsPerFeed[index])
-				if (!row.parent_station) stops.push(toApi(feed, row, undefined));
-	} else {
-		const indexes = await Promise.all(
-			feeds.map(async (feed) => stopIndex(feed))
-		);
-		for (const [index, feed] of feeds.entries()) {
-			const stopIndexForFeed = indexes[index];
-			for (const row of stopIndexForFeed.topLevel) {
-				if (route && !stopIndexForFeed.routes.get(row.stop_id)?.has(route))
-					continue;
-
-				stops.push(toApi(feed, row, stopIndexForFeed.routes.get(row.stop_id)));
-			}
-		}
+	if (near) {
+		const { lat, lon, radius } = near;
+		candidates = candidates
+			.map((candidate) => ({
+				...candidate,
+				distance: distanceMeters({ lat, lon }, locationOf(candidate.row)),
+			}))
+			.filter((candidate) => (candidate.distance ?? 0) <= radius)
+			.toSorted((a, b) => (a.distance ?? 0) - (b.distance ?? 0));
 	}
 
-	if (!near) return stops;
+	const routes = includeRoutes
+		? await routesForCandidates(
+				feeds,
+				candidates,
+				near !== undefined && route === undefined
+			)
+		: new Map<AgencyId, Map<string, Set<string>>>();
 
-	return stops
-		.map((stop) => ({ stop, distance: distanceMeters(near, stop.location) }))
-		.filter((entry) => entry.distance <= near.radius)
-		.toSorted((a, b) => a.distance - b.distance)
-		.map((entry) => ({ ...entry.stop, distance: Math.round(entry.distance) }));
+	return candidates.map((candidate) => {
+		const stop = toApi(
+			candidate.feed,
+			candidate.row,
+			routes.get(candidate.feed)?.get(candidate.row.stop_id)
+		);
+
+		return candidate.distance === undefined
+			? stop
+			: { ...stop, distance: Math.round(candidate.distance) };
+	});
+}
+
+/**
+ * Route lists for the stops about to be returned. A proximity answer asks the
+ * feed only about its handful of nearby stops; a full listing reads the feed's
+ * route index once, which the release publishes as its own small table.
+ */
+async function routesForCandidates(
+	feeds: readonly AgencyId[],
+	candidates: readonly Candidate[],
+	nearby: boolean
+): Promise<Map<AgencyId, Map<string, Set<string>>>> {
+	const index = new Map<AgencyId, Map<string, Set<string>>>();
+
+	for (const feed of feeds) {
+		const ids = candidates
+			.filter((candidate) => candidate.feed === feed)
+			.map((candidate) => candidate.row.stop_id);
+		if (ids.length === 0) continue;
+
+		let feedRoutes: Map<string, Set<string>>;
+		if (nearby) {
+			// eslint-disable-next-line no-await-in-loop -- one shared DuckDB connection
+			feedRoutes = await routesForStops(feed, ids);
+		} else {
+			// eslint-disable-next-line no-await-in-loop -- one shared DuckDB connection
+			const feedIndex = await stopIndex(feed);
+			feedRoutes = feedIndex.routes;
+		}
+
+		index.set(feed, feedRoutes);
+	}
+
+	return index;
 }
 
 /** With `feed`, resolve the id from that feed alone (an LIRR Penn shadowed by

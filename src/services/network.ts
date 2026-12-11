@@ -1,9 +1,15 @@
 import type { AgencyId } from "@/constants";
 import type { Stops } from "@/types/static";
-import { AGENCY_IDS, getStaticFeedUrl } from "@/constants";
+import {
+	AGENCY_IDS,
+	getJourneyIndexUrl,
+	getRoutesByStopUrl,
+	getStaticFeedUrl,
+} from "@/constants";
 import { loadTable } from "@/lib/loadTable";
 import { memoize } from "@/lib/memoize";
 import { runQuery } from "@/lib/parquet";
+import { cachedParquet } from "@/lib/parquetCache";
 
 export type StopRef = {
 	id: string;
@@ -23,17 +29,71 @@ type FeedStops = {
 	routes: Map<string, Set<string>>;
 };
 
-/** `stop_id` → every `route_id` with a trip serving it. */
-const routesByStop = memoize(async (agency: AgencyId) => {
+/**
+ * Feeds whose release has no `_routes_by_stop` table yet, so later calls skip
+ * the 404 and go to the next source.
+ */
+const missingRoutesByStopAsset = new Set<AgencyId>();
+
+/** Feeds whose release has no journey timeline index to borrow either. */
+const missingTimelineAsset = new Set<AgencyId>();
+
+/**
+ * `stop_id → route_id` rows, from the release's compact table when it exists
+ * and from the `stop_times ⋈ trips` join otherwise. `stopIds` narrows both, so
+ * a proximity answer asks for a handful of stops instead of a whole feed.
+ */
+async function routeRows(
+	agency: AgencyId,
+	stopIds?: readonly string[]
+): Promise<Array<{ stop_id: string; route_id: string }>> {
+	const narrowed = stopIds !== undefined && stopIds.length > 0;
+	const placeholders = narrowed ? stopIds.map(() => "?").join(", ") : "";
+	const parameters = narrowed ? [...stopIds] : [];
+
+	if (!missingRoutesByStopAsset.has(agency)) {
+		try {
+			return await runQuery<{ stop_id: string; route_id: string }>(
+				`SELECT stop_id, route_id FROM read_parquet('${getRoutesByStopUrl(agency)}')${narrowed ? ` WHERE stop_id IN (${placeholders})` : ""}`,
+				...parameters
+			);
+		} catch {
+			missingRoutesByStopAsset.add(agency);
+		}
+	}
+
+	// Until that table is published, the journey timeline index already answers
+	// this: same rows, `stop_id` and `route_id` both present, no join, and the
+	// file is on local disk because journey planning downloads it at boot.
+	if (!missingTimelineAsset.has(agency)) {
+		try {
+			const timeline = await cachedParquet(
+				getJourneyIndexUrl(agency, "timeline")
+			);
+
+			return await runQuery<{ stop_id: string; route_id: string }>(
+				`SELECT DISTINCT stop_id, route_id FROM read_parquet('${timeline}')${narrowed ? ` WHERE stop_id IN (${placeholders})` : ""}`,
+				...parameters
+			);
+		} catch {
+			missingTimelineAsset.add(agency);
+		}
+	}
+
 	const stopTimesUrl = getStaticFeedUrl(agency, "stop_times");
 	const tripsUrl = getStaticFeedUrl(agency, "trips");
 
-	const rows = await runQuery<{ stop_id: string; route_id: string }>(
+	return runQuery<{ stop_id: string; route_id: string }>(
 		`SELECT DISTINCT st.stop_id, t.route_id
 		 FROM read_parquet('${stopTimesUrl}') st
-		 JOIN read_parquet('${tripsUrl}') t ON t.trip_id = st.trip_id`
+		 JOIN read_parquet('${tripsUrl}') t ON t.trip_id = st.trip_id${narrowed ? ` WHERE st.stop_id IN (${placeholders})` : ""}`,
+		...parameters
 	);
+}
 
+function routesFromRows(
+	rows: ReadonlyArray<{ stop_id: string; route_id: string }>
+): Map<string, Set<string>> {
 	const index = new Map<string, Set<string>>();
 
 	for (const row of rows) {
@@ -47,7 +107,34 @@ const routesByStop = memoize(async (agency: AgencyId) => {
 	}
 
 	return index;
-});
+}
+
+/** `stop_id` → every `route_id` with a trip serving it. */
+const routesByStop = memoize(async (agency: AgencyId) =>
+	routesFromRows(await routeRows(agency))
+);
+
+/** The same answer for a named set of stops, which is all a radius query needs. */
+const routesForStopSet = memoize(
+	async (agency: AgencyId, stopIds: readonly string[]) =>
+		routesFromRows(await routeRows(agency, stopIds)),
+	Number.POSITIVE_INFINITY,
+	64
+);
+
+/**
+ * Routes for the stops a radius query is about to return. A targeted read is
+ * still a scan of one feed's stop times, so the same search area answers from
+ * the memo; ids are sorted first so one area is one key.
+ */
+export async function routesForStops(
+	agency: AgencyId,
+	stopIds: readonly string[]
+): Promise<Map<string, Set<string>>> {
+	if (stopIds.length === 0) return new Map();
+
+	return routesForStopSet(agency, [...stopIds].toSorted());
+}
 
 /**
  * The per-feed stop index: every row by id, the top-level subset, and the

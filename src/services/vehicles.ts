@@ -32,6 +32,13 @@ export type ApiVehicle = {
 	speed?: number;
 	nextStop?: string;
 	nextStopId?: string;
+	/**
+	 * Where the trip ends: the last stop its update still lists it calling at.
+	 * Two trains at one signal are otherwise identical rows, and subway
+	 * realtime trip ids are not in the static timetable, so this is the only
+	 * destination the live feed can be asked for.
+	 */
+	destination?: string;
 	occupancy?: string;
 	/**
 	 * The rolling stock the train is made of, when the railroad reports it:
@@ -86,6 +93,7 @@ type PreparedVehicle = {
 	tripId: string;
 	feedRouteId?: string;
 	nextStop?: string;
+	destination?: string;
 };
 
 type MatchedVehicle = PreparedVehicle & { route: string };
@@ -96,6 +104,17 @@ const cachedTripLookup = memoize(
 		lookupTrips(feed, tripIds),
 	FEED_TTL_MS
 );
+
+/**
+ * The trip's last stop: where it is going. A trip update lists the stops the
+ * train has left to call at, in order, so the furthest one it still carries is
+ * the terminus; a feed that sends no updates leaves this undefined rather than
+ * guessing from a route's usual terminus.
+ */
+function lastStopOf(update: FeedTripUpdate | undefined): string | undefined {
+	const stops = update?.stopTimeUpdate ?? [];
+	return stops.at(-1)?.stopId ?? undefined;
+}
 
 /**
  * Bus feeds are one citywide realtime payload, and each subway cluster is
@@ -110,10 +129,16 @@ const prepareRealtimeVehicles = memoize(
 		const entities = await fetchRealtime(feed, routes);
 		const now = Date.now() / 1000;
 		const ahead = new Map<string, string>();
+		const termini = new Map<string, string>();
 		for (const entity of entities) {
 			const tripId = entity.tripUpdate?.trip?.tripId;
 			const next = nextStopAhead(entity.tripUpdate, now);
 			if (tripId && next && !ahead.has(tripId)) ahead.set(tripId, next);
+			// A vehicle entity usually carries no trip update of its own; the
+			// terminus comes from the update entity for the same trip.
+			const terminus = lastStopOf(entity.tripUpdate);
+			if (tripId && terminus && !termini.has(tripId))
+				termini.set(tripId, terminus);
 		}
 
 		return entities.flatMap((entity) => {
@@ -125,6 +150,7 @@ const prepareRealtimeVehicles = memoize(
 							tripId,
 							feedRouteId: entity.vehicle?.trip?.routeId,
 							nextStop: ahead.get(tripId),
+							destination: lastStopOf(entity.tripUpdate) ?? termini.get(tripId),
 						},
 					]
 				: [];
@@ -266,15 +292,15 @@ export async function getVehiclesForAgency(
 	});
 	const stopIds = [
 		...new Set(
-			visible.flatMap(({ entity, nextStop }) => [
+			visible.flatMap(({ entity, nextStop, destination }) => [
 				...(entity.vehicle?.stopId ? [entity.vehicle.stopId] : []),
 				...(nextStop ? [nextStop] : []),
+				...(destination ? [destination] : []),
 			])
 		),
 	];
 	const refs = await stopRefs(feed, stopIds);
-
-	return visible.map(({ entity, nextStop, route, radar }) => {
+	return visible.map(({ entity, nextStop, destination, route, radar }) => {
 		const { vehicle } = entity;
 		const position = vehicle?.position;
 		const { location, positionSource } = locateVehicle(
@@ -286,6 +312,7 @@ export async function getVehiclesForAgency(
 			? [location.lon, location.lat]
 			: undefined;
 		const next = nextStop ? refs.get(nextStop) : undefined;
+		const destinationRef = destination ? refs.get(destination) : undefined;
 
 		return {
 			id: entity.id ?? vehicle?.vehicle?.id ?? "",
@@ -302,6 +329,7 @@ export async function getVehiclesForAgency(
 			speed: position?.speed,
 			nextStop: next?.name,
 			nextStopId: next?.id,
+			...(destinationRef ? { destination: destinationRef.name } : {}),
 			occupancy: vehicle?.occupancyStatus,
 			...(radar?.consist?.fleet
 				? { fleet: radar.consist.fleet.trim().toUpperCase() }
